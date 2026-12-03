@@ -1,0 +1,199 @@
+# Landcover Statistics of Eaton Fire
+
+We now know the geospatial extent of the burn damage as well as the the amount of greenery before and after the fires. Let's look at the exact land cover types of what was in the Eaton burn perimeter. Is it mostly trees? Cropland? Built area? 
+
+To do this we finally bring in our dataset, the land use land cover (LULC) class csv.
+
+## Load Packages
+
+```{python}
+# import packages
+import numpy as np
+import pandas as pd
+import geopandas as gpd
+import xarray as xr
+import rioxarray as rioxr
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import os
+
+from shapely import box
+
+import pystac_client
+import planetary_computer
+
+from IPython.display import Image
+```
+
+## Preparing Data
+
+First, we load in our data.
+
+```{python}
+labels = pd.read_csv(os.path.join('data', 'io-lulc-9-class-labels.csv'))
+
+eaton = gpd.read_file(os.path.join('data', 'Eaton_Perimeter_20250121', 'Eaton_Perimeter_20250121.shp'))
+palisades = gpd.read_file(os.path.join('data', 'Palisades_Perimieter_20250121', 'Palisades_Perimieter_20250121.shp'))
+landsat = xr.open_dataset('data/landsat8-2025-02-23-palisades-eaton.nc')
+```
+
+Then using the eaton shapefile, we make a bounding box.
+```{python}
+# Create list of bounding box coords for search in 4326 CRS
+eaton_bbox = list(eaton.to_crs('epsg:4326')
+                       .total_bounds
+                       )
+eaton_bbox
+```
+
+Since we don't have any geospatial data pertaining to the LULC classes, we must access it with a catalog search. We do this using the Microsoft Planetary Computer data catalog. We access the most recent data, from 2023.
+
+```{python}
+# Open MPC data catalog
+catalog = pystac_client.Client.open(
+    "https://planetarycomputer.microsoft.com/api/stac/v1",
+    modifier=planetary_computer.sign_inplace,
+)
+
+# Search MPC catalog
+search = catalog.search(collections=['io-lulc-annual-v02'],
+                        bbox=eaton_bbox,
+                        datetime='2023')
+
+# Retrieve search items
+items = search.item_collection()
+print(f"Returned {len(items)} Items")
+items
+```
+
+Our data has been returned in items, and the first item should be our 2023 map. 
+```{python}
+# Select the 2023 map (the first item) and check it is the right one
+item = items[0]
+assert item.properties['start_datetime'].startswith('2023')
+print(item.id)
+
+```
+
+After ensuring that we got the data we want, we can store it as a variable.
+```{python}
+# Access raster data from item
+lulc = rioxr.open_rasterio(item.assets['data'].href)
+lulc
+```
+
+There is only one band in this array, so let's remove it to turn it into a 2-D array, which will make it easier to work with.
+```{python}
+# Remove length 1 dimension (band) and its coordinate
+lulc = lulc.squeeze('band', drop=True)
+print("Sizes of dimensions:", dict(lulc.sizes))
+print("Data type:", lulc.dtype)
+print("CRS:", lulc.rio.crs)
+```
+
+## Mapping LULC classes
+
+To map LULC classes for the Eaton fire, we first need to clip the LULC data to our eaton data. 
+
+```{python}
+#| output: true
+# Match CRSs and verify update
+eaton_match = eaton.to_crs(lulc.rio.crs)
+assert eaton_match.crs == lulc.rio.crs
+
+lulc_clip = (lulc.rio.clip_box(*eaton_match.total_bounds)
+                 .rio.clip(eaton_match.geometry)
+                 )
+
+# Examine results
+lulc_clip.plot()
+```
+
+But this map doesn't tell us what the land cover classes are. So we use `zip()` to pair up the class labels and corresponding colors defined in our LULC csv and plot those to get an informative legend.
+
+```{python}
+#| output: true
+# Classes present in the clipped raster (without No Data)
+present = labels[labels['code'].isin(np.unique(lulc_clip)) & (labels['code'] != 0)]
+
+# One legend entry per class
+# zip() pairs up the colors and names: ('#419bdf', 'Water'), ('#397d49', 'Trees'), ...
+legend_entries = []
+for color, name in zip(present['color'], present['class_label']):
+    legend_entries.append(mpatches.Patch(color=color, label=name))
+
+fig, ax = plt.subplots(figsize=(8, 5))
+lulc_clip.plot(ax=ax,
+               levels=list(labels['code']) + [12],
+               colors=list(labels['color']),
+               add_colorbar=False)
+ax.legend(handles=legend_entries, loc='upper left', bbox_to_anchor=(1, 1))
+ax.set_title('Land cover within the Eaton Fire perimeter (2023)')
+ax.axis('off')
+plt.show()
+```
+
+It seems like the two biggest LULC classes burned during the Eaton fire were trees and rangeland. Third is built area. There are also very small portions of water and bare ground.
+
+![Forest in Eaton Canyon](https://www.visitpasadena.com/imager/assets_simpleviewinc_com/simpleview/image/upload/crm/pasadenaca/Eaton-Canyon-Edie-Tyebkhan-for-Visit-Pasadena--11--medium_EA7BA23A-932F-1979-84A255B892BCAD98-ea7b9fd5cbbf865_ea7baad3-a101-9043-73e2d1eef2ed3a13_e45adf5f6bc0c5c2a30a39868f44eab6.jpg)
+
+![Rangeland](https://www.climatehubs.usda.gov/sites/default/files/styles/wide_article_ratio/public/AdobeStock_360523403_0.jpeg?itok=V1sV4Pm2)
+
+## Land Cover Statistics
+
+The map is a great visual of what LULC classes were affected by the fire. Let's do some statistics to get some actual numbers though!
+
+First we need to calculate the number of pixels per class.
+
+```{python}
+np.unique(lulc_clip, return_counts=True)
+```
+
+Then we can make a dataframe with this information!
+
+```{python}
+d = {'code' : np.unique(lulc_clip, return_counts=True)[0],
+     'n_pixels' : np.unique(lulc_clip, return_counts=True)[1],
+     }
+
+pix_counts = pd.DataFrame(d)
+```
+
+```{python}
+classes = pd.merge(pix_counts, labels, on = 'code', how = 'inner')
+```
+
+We can calculate the total number of pixels so that we can perform some statistics like finding percentage of each LULC class. 
+
+```{python}
+total_pixels = sum(classes.iloc[1:]['n_pixels'])
+```
+
+```{python}
+#| output: true
+classes['percentage'] = (classes['n_pixels'] / total_pixels) * 100 
+classes
+```
+
+Calculating the percentage of each LULC class above 1%
+
+```{python}
+#| output: true
+fig, ax = plt.subplots(figsize=(8, 5))
+
+above_1 = classes[(classes['percentage'] >= 1) & (classes['class_label'] != 'No Data')]
+
+ax1 = ax.barh(above_1['class_label'], above_1['percentage'])
+ax.set_xlabel('Percentage of Area (%)')
+ax.set_title('Land Cover Within the Eaton Fire Perimeter (2023, classes above 1%)')
+ax.bar_label(ax1)
+ax.margins(x=0.15, y=0.07) 
+```
+
+This data matches what we observed from the map, with rangeland taking up the largest portion of what was burned, then trees, and then built area. Though the Eaton fire occured almost 2 years ago, it is clear that the land is still recovering. In addition, many people werer greatly affected, evidenced by the fact that about 70% of known burnt area within the fire scar was either rangeland or built area. Even now, promised [relief funds have yet to disburse](https://www.latimes.com/california/story/2026-09-03/eaton-palisades-fire-recovery-aid-ends-as-fema-funds-stall) and victims are relying on [GoFundMe campaigns](https://latino.ucla.edu/press/altadenas-recovery-extends-far-beyond-rebuilding-more-than-18-months-after-the-eaton-fire/) to stay afloat.
+
+# References
+
+Los Angeles County. (2025). Palisades and Eaton dissolved fire perimeters (2025) [GIS dataset]. Los Angeles County Enterprise GIS. https://egis-lacounty.hub.arcgis.com/datasets/lacounty::palisades-and-eaton-dissolved-fire-perimeters-2025
+
+Microsoft. (n.d.). Landsat Collection 2 Level-2. Microsoft Planetary Computer. https://planetarycomputer.microsoft.com/dataset/landsat-c2-l2
